@@ -89,6 +89,15 @@ fun PlayerSheets(
       } else null
 
       var showFilePicker by remember { mutableStateOf(false) }
+      var showOnlineSearch by remember { mutableStateOf(false) }
+
+      if (showOnlineSearch) {
+        app.marlboroadvance.mpvex.driveplayer.subtitles.OnlineSubtitleDialog(
+          mediaTitle = currentMediaTitle,
+          onSubtitleReady = { onAddSubtitle(it) },
+          onDismiss = { showOnlineSearch = false },
+        )
+      }
 
       if (showFilePicker) {
           app.marlboroadvance.mpvex.ui.browser.dialogs.FilePickerDialog(
@@ -130,7 +139,8 @@ fun PlayerSheets(
         onRemoveSubtitle = onRemoveSubtitle,
         onOpenSubtitleSettings = { onOpenPanel(Panels.SubtitleSettings) },
         onOpenSubtitleDelay = { onOpenPanel(Panels.SubtitleDelay) },
-        onDismissRequest = onDismissRequest
+        onDismissRequest = onDismissRequest,
+        onSearchOnline = { showOnlineSearch = true },
       )
     }
 

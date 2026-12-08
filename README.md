@@ -6,6 +6,23 @@ Satu fitur baru: **resume berdasarkan nama file**, seperti nPlayer. Posisi tonto
 
 > **Status build:** perubahan kode ditulis dengan membaca source upstream, tetapi **belum pernah dikompilasi atau dijalankan di perangkat** oleh penulisnya (lingkungan tanpa Android SDK/HP). Build pertama di GitHub Actions adalah kompilasi pertama. Kalau gagal, kirim log-nya. Jalankan checklist pengujian di bawah di HP-mu sebelum mengandalkannya.
 
+## Basis upstream
+
+Sinkron dengan upstream `marlboro-advance/mpvEx` `master` (`f4ea63e`, 24 Okt 2026; rilis resmi terbaru masih v1.3.1). Kode fork sebelumnya sudah hampir sama dengan master; yang baru masuk hanya intent-filter link http(s) di manifest dan `website/README.md`. Hook resume milik fork tidak berubah.
+
+## Subtitle online (OpenSubtitles + SubDL)
+
+Di player: sheet *Subtitles* → ikon awan-unduh (kiri ikon palet). Dialog mengisi judul dan S/E otomatis dari nama file (`MediaInfoParser`), bahasa default dari pengaturan, bisa memilih penyedia (satu atau keduanya). Ketuk hasil: diunduh, disimpan, ditambahkan ke mpv dan langsung dipilih.
+
+Pengaturan: *Settings → Subtitles → Subtitle online* (API key OpenSubtitles, username/password OpenSubtitles opsional untuk kuota lebih besar, API key SubDL, bahasa default seperti `id,en`).
+
+Penyimpanan: ke *folder simpan subtitle* kalau sudah diatur (subfolder CRC32 judul media, sama dengan yang dipindai player), jika tidak ke `Android/data/<package>/files/online_subs/<CRC32>/`. Subtitle yang pernah diunduh otomatis muncul lagi di daftar saat video yang sama diputar. SubDL mengirim ZIP: file diekstrak, untuk paket musim dipilih yang nomor episodenya cocok.
+
+File baru: `driveplayer/subtitles/{OnlineSubtitleClient,OnlineSubtitleStore,OnlineSubtitleDialog,OnlineSubtitlePreferencesSection}.kt`.
+File upstream yang disentuh (kecil): `preferences/SubtitlesPreferences.kt`, `ui/preferences/SubtitlesPreferencesScreen.kt`, `ui/player/controls/PlayerSheets.kt`, `ui/player/controls/components/sheets/SubtitleTracksSheet.kt`, `ui/player/PlayerViewModel.kt` (`scanLocalSubtitles`).
+
+Belum dikompilasi dan belum diuji ke server asli (tidak ada Android SDK/jaringan di lingkungan penulisan). Format respons SubDL dan perilaku SAF `createFile` perlu dicek saat build pertama.
+
 ## Package yang dipakai PWA
 
 | | |

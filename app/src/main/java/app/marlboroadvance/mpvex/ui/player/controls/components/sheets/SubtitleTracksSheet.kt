@@ -33,6 +33,7 @@ fun SubtitlesSheet(
   onOpenSubtitleDelay: () -> Unit,
   onRemoveSubtitle: (Int) -> Unit,
   onDismissRequest: () -> Unit,
+  onSearchOnline: () -> Unit = {},
   modifier: Modifier = Modifier
 ) {
   val items = remember(tracks) {
@@ -62,6 +63,9 @@ fun SubtitlesSheet(
         stringResource(R.string.player_sheets_add_ext_sub),
         onAddSubtitle,
         actions = {
+          IconButton(onClick = onSearchOnline) {
+            Icon(Icons.Default.CloudDownload, null)
+          }
           IconButton(onClick = onOpenSubtitleSettings) {
             Icon(Icons.Default.Palette, null)
           }

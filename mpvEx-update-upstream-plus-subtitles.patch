@@ -1,0 +1,919 @@
+diff --git a/README.md b/README.md
+index b90ee44..4286008 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,23 @@ Satu fitur baru: **resume berdasarkan nama file**, seperti nPlayer. Posisi tonto
+ 
+ > **Status build:** perubahan kode ditulis dengan membaca source upstream, tetapi **belum pernah dikompilasi atau dijalankan di perangkat** oleh penulisnya (lingkungan tanpa Android SDK/HP). Build pertama di GitHub Actions adalah kompilasi pertama. Kalau gagal, kirim log-nya. Jalankan checklist pengujian di bawah di HP-mu sebelum mengandalkannya.
+ 
++## Basis upstream
++
++Sinkron dengan upstream `marlboro-advance/mpvEx` `master` (`f4ea63e`, 24 Okt 2026; rilis resmi terbaru masih v1.3.1). Kode fork sebelumnya sudah hampir sama dengan master; yang baru masuk hanya intent-filter link http(s) di manifest dan `website/README.md`. Hook resume milik fork tidak berubah.
++
++## Subtitle online (OpenSubtitles + SubDL)
++
++Di player: sheet *Subtitles* → ikon awan-unduh (kiri ikon palet). Dialog mengisi judul dan S/E otomatis dari nama file (`MediaInfoParser`), bahasa default dari pengaturan, bisa memilih penyedia (satu atau keduanya). Ketuk hasil: diunduh, disimpan, ditambahkan ke mpv dan langsung dipilih.
++
++Pengaturan: *Settings → Subtitles → Subtitle online* (API key OpenSubtitles, username/password OpenSubtitles opsional untuk kuota lebih besar, API key SubDL, bahasa default seperti `id,en`).
++
++Penyimpanan: ke *folder simpan subtitle* kalau sudah diatur (subfolder CRC32 judul media, sama dengan yang dipindai player), jika tidak ke `Android/data/<package>/files/online_subs/<CRC32>/`. Subtitle yang pernah diunduh otomatis muncul lagi di daftar saat video yang sama diputar. SubDL mengirim ZIP: file diekstrak, untuk paket musim dipilih yang nomor episodenya cocok.
++
++File baru: `driveplayer/subtitles/{OnlineSubtitleClient,OnlineSubtitleStore,OnlineSubtitleDialog,OnlineSubtitlePreferencesSection}.kt`.
++File upstream yang disentuh (kecil): `preferences/SubtitlesPreferences.kt`, `ui/preferences/SubtitlesPreferencesScreen.kt`, `ui/player/controls/PlayerSheets.kt`, `ui/player/controls/components/sheets/SubtitleTracksSheet.kt`, `ui/player/PlayerViewModel.kt` (`scanLocalSubtitles`).
++
++Belum dikompilasi dan belum diuji ke server asli (tidak ada Android SDK/jaringan di lingkungan penulisan). Format respons SubDL dan perilaku SAF `createFile` perlu dicek saat build pertama.
++
+ ## Package yang dipakai PWA
+ 
+ | | |
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 298ff83..5830898 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -251,6 +251,8 @@
+ 
+                 <data android:scheme="content" />
+                 <data android:scheme="file" />
++                <data android:scheme="http" />
++                <data android:scheme="https" />
+                 <data android:mimeType="video/*" />
+                 <data android:mimeType="audio/*" />
+                 <data android:mimeType="image/*" />
+@@ -263,6 +265,25 @@
+                 <data android:mimeType="application/vnd.apple.mpegurl" />
+                 <data android:mimeType="application/x-mpegurl" />
+             </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.VIEW" />
++
++                <category android:name="android.intent.category.DEFAULT" />
++                <category android:name="android.intent.category.BROWSABLE" />
++
++                <data android:scheme="http" />
++                <data android:scheme="https" />
++                <data android:pathPattern=".*\\.mkv" />
++                <data android:pathPattern=".*\\.mp4" />
++                <data android:pathPattern=".*\\.webm" />
++                <data android:pathPattern=".*\\.avi" />
++                <data android:pathPattern=".*\\.mov" />
++                <data android:pathPattern=".*\\.m4v" />
++                <data android:pathPattern=".*\\.flac" />
++                <data android:pathPattern=".*\\.mp3" />
++                <data android:pathPattern=".*\\.ogg" />
++                <data android:pathPattern=".*\\.m3u8.*" />
++            </intent-filter>
+         </activity>
+ 
+         <service
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleClient.kt b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleClient.kt
+new file mode 100644
+index 0000000..adfa46e
+--- /dev/null
++++ b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleClient.kt
+@@ -0,0 +1,322 @@
++package app.marlboroadvance.mpvex.driveplayer.subtitles
++
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import okhttp3.MediaType.Companion.toMediaType
++import okhttp3.OkHttpClient
++import okhttp3.Request
++import okhttp3.RequestBody.Companion.toRequestBody
++import org.json.JSONObject
++import java.io.ByteArrayInputStream
++import java.net.URLEncoder
++import java.util.concurrent.TimeUnit
++import java.util.zip.ZipInputStream
++
++/** Fork: pencarian dan unduh subtitle dari OpenSubtitles (REST v1) dan SubDL. */
++enum class SubtitleProvider(val label: String) {
++  OpenSubtitles("OpenSubtitles"),
++  SubDL("SubDL"),
++}
++
++data class OnlineSubtitle(
++  val provider: SubtitleProvider,
++  /** Nama rilis / nama file yang ditampilkan. */
++  val title: String,
++  val language: String,
++  /** OpenSubtitles: file_id. SubDL: path/URL zip. */
++  val ref: String,
++  /** Info tambahan satu baris (jumlah unduhan, penulis, dll). */
++  val info: String = "",
++  val season: Int? = null,
++  val episode: Int? = null,
++)
++
++data class OnlineSubtitleConfig(
++  val openSubtitlesApiKey: String,
++  val openSubtitlesUsername: String,
++  val openSubtitlesPassword: String,
++  val subdlApiKey: String,
++)
++
++data class DownloadedSubtitle(
++  val fileName: String,
++  val bytes: ByteArray,
++)
++
++class OnlineSubtitleException(message: String) : Exception(message)
++
++object OnlineSubtitleClient {
++  private const val OS_BASE = "https://api.opensubtitles.com/api/v1"
++  private const val SUBDL_API = "https://api.subdl.com/api/v1/subtitles"
++  private const val SUBDL_DL = "https://dl.subdl.com"
++  private const val USER_AGENT = "DrivePlayerMPV v1.0"
++  private val JSON = "application/json".toMediaType()
++  private val SUB_EXT = setOf("srt", "ass", "ssa", "vtt", "sub")
++
++  private val client =
++    OkHttpClient.Builder()
++      .connectTimeout(15, TimeUnit.SECONDS)
++      .readTimeout(30, TimeUnit.SECONDS)
++      .build()
++
++  // Token login OpenSubtitles disimpan di memori selama proses hidup.
++  private var osToken: String? = null
++  private var osTokenKey: String? = null
++  private var osApiBase: String = OS_BASE
++
++  private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
++
++  private fun execute(request: Request): String =
++    client.newCall(request).execute().use { r ->
++      val body = r.body.string()
++      if (!r.isSuccessful) {
++        val msg =
++          runCatching { JSONObject(body).optString("message") }.getOrNull().orEmpty()
++        throw OnlineSubtitleException(
++          when (r.code) {
++            401 -> "API key / login ditolak (401). Cek pengaturan. $msg"
++            403 -> "Akses ditolak (403). $msg"
++            406 -> "Kuota unduhan habis (406). $msg"
++            429 -> "Terlalu banyak permintaan (429), coba lagi nanti."
++            else -> "Gagal (HTTP ${r.code}). $msg"
++          }.trim(),
++        )
++      }
++      body
++    }
++
++  // ---------------------------------------------------------------- search
++
++  suspend fun search(
++    provider: SubtitleProvider,
++    config: OnlineSubtitleConfig,
++    query: String,
++    languages: String,
++    season: Int?,
++    episode: Int?,
++  ): List<OnlineSubtitle> =
++    withContext(Dispatchers.IO) {
++      when (provider) {
++        SubtitleProvider.OpenSubtitles -> searchOpenSubtitles(config, query, languages, season, episode)
++        SubtitleProvider.SubDL -> searchSubDl(config, query, languages, season, episode)
++      }
++    }
++
++  private fun searchOpenSubtitles(
++    config: OnlineSubtitleConfig,
++    query: String,
++    languages: String,
++    season: Int?,
++    episode: Int?,
++  ): List<OnlineSubtitle> {
++    if (config.openSubtitlesApiKey.isBlank()) {
++      throw OnlineSubtitleException("API key OpenSubtitles belum diisi (Pengaturan > Subtitle).")
++    }
++    val langs =
++      languages.split(',', ' ').map { it.trim().lowercase() }.filter { it.isNotEmpty() }
++        .distinct().sorted().joinToString(",")
++    // Parameter harus urut alfabet & huruf kecil agar tidak di-redirect oleh API.
++    val params = sortedMapOf<String, String>("query" to query.lowercase())
++    if (langs.isNotEmpty()) params["languages"] = langs
++    if (season != null && episode != null) {
++      params["season_number"] = season.toString()
++      params["episode_number"] = episode.toString()
++    }
++    val qs = params.entries.joinToString("&") { "${it.key}=${enc(it.value)}" }
++    val req =
++      Request.Builder()
++        .url("$OS_BASE/subtitles?$qs")
++        .header("Api-Key", config.openSubtitlesApiKey)
++        .header("User-Agent", USER_AGENT)
++        .header("Accept", "application/json")
++        .build()
++    val data = JSONObject(execute(req)).optJSONArray("data") ?: return emptyList()
++    val out = mutableListOf<OnlineSubtitle>()
++    for (i in 0 until data.length()) {
++      val attr = data.getJSONObject(i).optJSONObject("attributes") ?: continue
++      val file = attr.optJSONArray("files")?.optJSONObject(0) ?: continue
++      val fileId = file.optLong("file_id", -1L)
++      if (fileId < 0) continue
++      val fd = attr.optJSONObject("feature_details")
++      val title =
++        attr.optString("release").ifBlank { file.optString("file_name") }
++          .ifBlank { fd?.optString("title").orEmpty() }
++      val downloads = attr.optInt("download_count", 0)
++      val flags = buildList {
++        if (attr.optBoolean("hearing_impaired", false)) add("HI")
++        if (attr.optBoolean("ai_translated", false)) add("AI")
++        if (attr.optBoolean("machine_translated", false)) add("MT")
++      }
++      out +=
++        OnlineSubtitle(
++          provider = SubtitleProvider.OpenSubtitles,
++          title = title,
++          language = attr.optString("language").uppercase(),
++          ref = fileId.toString(),
++          info = (listOf("$downloads unduhan") + flags).joinToString(" · "),
++          season = fd?.optInt("season_number", 0)?.takeIf { it > 0 },
++          episode = fd?.optInt("episode_number", 0)?.takeIf { it > 0 },
++        )
++    }
++    return out.sortedByDescending { it.info.substringBefore(' ').toIntOrNull() ?: 0 }
++  }
++
++  private fun searchSubDl(
++    config: OnlineSubtitleConfig,
++    query: String,
++    languages: String,
++    season: Int?,
++    episode: Int?,
++  ): List<OnlineSubtitle> {
++    if (config.subdlApiKey.isBlank()) {
++      throw OnlineSubtitleException("API key SubDL belum diisi (Pengaturan > Subtitle).")
++    }
++    val langs =
++      languages.split(',', ' ').map { it.trim().uppercase() }.filter { it.isNotEmpty() }
++        .distinct().joinToString(",")
++    val sb = StringBuilder("$SUBDL_API?api_key=${enc(config.subdlApiKey)}&film_name=${enc(query)}")
++    if (langs.isNotEmpty()) sb.append("&languages=${enc(langs)}")
++    if (season != null && episode != null) {
++      sb.append("&type=tv&season_number=$season&episode_number=$episode")
++    }
++    sb.append("&subs_per_page=30")
++    val req =
++      Request.Builder().url(sb.toString()).header("Accept", "application/json").build()
++    val root = JSONObject(execute(req))
++    if (root.has("status") && !root.optBoolean("status", true)) {
++      throw OnlineSubtitleException(root.optString("error").ifBlank { "SubDL: pencarian gagal." })
++    }
++    val arr = root.optJSONArray("subtitles") ?: return emptyList()
++    val out = mutableListOf<OnlineSubtitle>()
++    for (i in 0 until arr.length()) {
++      val o = arr.getJSONObject(i)
++      val url = o.optString("url")
++      if (url.isBlank()) continue
++      val author = o.optString("author")
++      out +=
++        OnlineSubtitle(
++          provider = SubtitleProvider.SubDL,
++          title = o.optString("release_name").ifBlank { o.optString("name") },
++          language =
++            o.optString("lang").ifBlank { o.optString("language") }.uppercase(),
++          ref = url,
++          info = if (author.isNotBlank()) "oleh $author" else "",
++          season = o.optInt("season", 0).takeIf { it > 0 },
++          episode = o.optInt("episode", 0).takeIf { it > 0 },
++        )
++    }
++    return out
++  }
++
++  // -------------------------------------------------------------- download
++
++  suspend fun download(
++    sub: OnlineSubtitle,
++    config: OnlineSubtitleConfig,
++    wantedEpisode: Int?,
++  ): DownloadedSubtitle =
++    withContext(Dispatchers.IO) {
++      when (sub.provider) {
++        SubtitleProvider.OpenSubtitles -> downloadOpenSubtitles(sub, config)
++        SubtitleProvider.SubDL -> downloadSubDl(sub, wantedEpisode)
++      }
++    }
++
++  private fun osLogin(config: OnlineSubtitleConfig): String? {
++    if (config.openSubtitlesUsername.isBlank() || config.openSubtitlesPassword.isBlank()) return null
++    val key = "${config.openSubtitlesApiKey}|${config.openSubtitlesUsername}|${config.openSubtitlesPassword}"
++    if (osToken != null && osTokenKey == key) return osToken
++    val body =
++      JSONObject()
++        .put("username", config.openSubtitlesUsername)
++        .put("password", config.openSubtitlesPassword)
++        .toString()
++        .toRequestBody(JSON)
++    val req =
++      Request.Builder()
++        .url("$OS_BASE/login")
++        .header("Api-Key", config.openSubtitlesApiKey)
++        .header("User-Agent", USER_AGENT)
++        .header("Accept", "application/json")
++        .post(body)
++        .build()
++    val res = JSONObject(execute(req))
++    osToken = res.optString("token").ifBlank { null }
++    osTokenKey = key
++    val base = res.optString("base_url")
++    osApiBase = if (base.isNotBlank()) "https://$base/api/v1" else OS_BASE
++    return osToken
++  }
++
++  private fun downloadOpenSubtitles(
++    sub: OnlineSubtitle,
++    config: OnlineSubtitleConfig,
++  ): DownloadedSubtitle {
++    val token = osLogin(config)
++    val body = JSONObject().put("file_id", sub.ref.toLong()).toString().toRequestBody(JSON)
++    val rb =
++      Request.Builder()
++        .url("$osApiBase/download")
++        .header("Api-Key", config.openSubtitlesApiKey)
++        .header("User-Agent", USER_AGENT)
++        .header("Accept", "application/json")
++        .post(body)
++    if (token != null) rb.header("Authorization", "Bearer $token")
++    val res = JSONObject(execute(rb.build()))
++    val link = res.optString("link")
++    if (link.isBlank()) throw OnlineSubtitleException("OpenSubtitles tidak memberi link unduhan.")
++    val name = res.optString("file_name").ifBlank { "${sub.title}.srt" }
++    val bytes = fetchBytes(link)
++    return DownloadedSubtitle(name, bytes)
++  }
++
++  private fun downloadSubDl(sub: OnlineSubtitle, wantedEpisode: Int?): DownloadedSubtitle {
++    val url = if (sub.ref.startsWith("http")) sub.ref else SUBDL_DL + sub.ref
++    val bytes = fetchBytes(url)
++    val isZip = bytes.size > 3 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()
++    if (!isZip) {
++      val n = sub.ref.substringAfterLast('/').ifBlank { "${sub.title}.srt" }
++      return DownloadedSubtitle(n, bytes)
++    }
++    val entries = mutableListOf<Pair<String, ByteArray>>()
++    ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
++      while (true) {
++        val e = zis.nextEntry ?: break
++        if (e.isDirectory) continue
++        val name = e.name.substringAfterLast('/')
++        if (name.substringAfterLast('.', "").lowercase() in SUB_EXT) {
++          entries += name to zis.readBytes()
++        }
++      }
++    }
++    if (entries.isEmpty()) throw OnlineSubtitleException("ZIP tidak berisi file subtitle.")
++    return pickEntry(entries, wantedEpisode).let { DownloadedSubtitle(it.first, it.second) }
++  }
++
++  /** Untuk paket satu musim: pilih file yang cocok nomor episodenya, kalau tidak ada ambil yang pertama. */
++  private fun pickEntry(
++    entries: List<Pair<String, ByteArray>>,
++    wantedEpisode: Int?,
++  ): Pair<String, ByteArray> {
++    if (entries.size == 1 || wantedEpisode == null) return entries.first()
++    val e = wantedEpisode
++    val patterns =
++      listOf(
++        Regex("""[Ee]0*$e(?!\d)"""),
++        Regex("""\b0*$e(?!\d)\b"""),
++        Regex("""[ _.\-]0*$e(?!\d)"""),
++      )
++    for (p in patterns) {
++      entries.firstOrNull { p.containsMatchIn(it.first.substringBeforeLast('.')) }?.let { return it }
++    }
++    return entries.first()
++  }
++
++  private fun fetchBytes(url: String): ByteArray {
++    val req = Request.Builder().url(url).header("User-Agent", USER_AGENT).build()
++    return client.newCall(req).execute().use { r ->
++      if (!r.isSuccessful) throw OnlineSubtitleException("Gagal mengunduh file (HTTP ${r.code}).")
++      r.body.bytes()
++    }
++  }
++}
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleDialog.kt b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleDialog.kt
+new file mode 100644
+index 0000000..5f754ff
+--- /dev/null
++++ b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleDialog.kt
+@@ -0,0 +1,238 @@
++package app.marlboroadvance.mpvex.driveplayer.subtitles
++
++import android.net.Uri
++import android.widget.Toast
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.lazy.LazyColumn
++import androidx.compose.foundation.lazy.items
++import androidx.compose.foundation.text.KeyboardActions
++import androidx.compose.foundation.text.KeyboardOptions
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.filled.Search
++import androidx.compose.material3.CircularProgressIndicator
++import androidx.compose.material3.FilterChip
++import androidx.compose.material3.HorizontalDivider
++import androidx.compose.material3.Icon
++import androidx.compose.material3.IconButton
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.OutlinedTextField
++import androidx.compose.material3.Surface
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextButton
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.compose.runtime.mutableStateListOf
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.input.ImeAction
++import androidx.compose.ui.text.style.TextOverflow
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.window.Dialog
++import androidx.compose.ui.window.DialogProperties
++import app.marlboroadvance.mpvex.preferences.SubtitlesPreferences
++import app.marlboroadvance.mpvex.utils.media.MediaInfoParser
++import kotlinx.coroutines.launch
++import org.koin.compose.koinInject
++
++/**
++ * Fork: dialog cari subtitle online (OpenSubtitles / SubDL) dari dalam player.
++ * Hasil diunduh, disimpan, lalu langsung ditambahkan & dipilih di mpv lewat [onSubtitleReady].
++ */
++@Composable
++fun OnlineSubtitleDialog(
++  mediaTitle: String,
++  onSubtitleReady: (Uri) -> Unit,
++  onDismiss: () -> Unit,
++) {
++  val context = LocalContext.current
++  val prefs: SubtitlesPreferences = koinInject()
++  val scope = rememberCoroutineScope()
++
++  val parsed = remember(mediaTitle) { runCatching { MediaInfoParser.parse(mediaTitle) }.getOrNull() }
++  var query by remember { mutableStateOf(parsed?.title?.ifBlank { null } ?: mediaTitle.substringBeforeLast('.')) }
++  var languages by remember { mutableStateOf(prefs.onlineSubLanguages.get()) }
++  var useOs by remember { mutableStateOf(true) }
++  var useSubdl by remember { mutableStateOf(true) }
++  val season = parsed?.season?.takeIf { parsed.type == "tv" }
++  val episode = parsed?.episode?.takeIf { parsed.type == "tv" }
++
++  val results = remember { mutableStateListOf<OnlineSubtitle>() }
++  var loading by remember { mutableStateOf(false) }
++  var downloadingRef by remember { mutableStateOf<String?>(null) }
++  var message by remember { mutableStateOf<String?>(null) }
++
++  fun config() =
++    OnlineSubtitleConfig(
++      openSubtitlesApiKey = prefs.openSubtitlesApiKey.get().trim(),
++      openSubtitlesUsername = prefs.openSubtitlesUsername.get().trim(),
++      openSubtitlesPassword = prefs.openSubtitlesPassword.get(),
++      subdlApiKey = prefs.subdlApiKey.get().trim(),
++    )
++
++  fun doSearch() {
++    if (loading || query.isBlank()) return
++    prefs.onlineSubLanguages.set(languages)
++    loading = true
++    message = null
++    results.clear()
++    scope.launch {
++      val cfg = config()
++      val errors = mutableListOf<String>()
++      val all = mutableListOf<OnlineSubtitle>()
++      val providers =
++        buildList {
++          if (useOs) add(SubtitleProvider.OpenSubtitles)
++          if (useSubdl) add(SubtitleProvider.SubDL)
++        }
++      for (p in providers) {
++        runCatching { OnlineSubtitleClient.search(p, cfg, query.trim(), languages, season, episode) }
++          .onSuccess { all += it }
++          .onFailure { errors += "${p.label}: ${it.message ?: "gagal"}" }
++      }
++      results.addAll(all)
++      message =
++        when {
++          errors.isNotEmpty() && all.isEmpty() -> errors.joinToString("\n")
++          all.isEmpty() -> "Tidak ada hasil."
++          errors.isNotEmpty() -> errors.joinToString("\n")
++          else -> null
++        }
++      loading = false
++    }
++  }
++
++  fun pick(sub: OnlineSubtitle) {
++    if (downloadingRef != null) return
++    downloadingRef = sub.ref
++    scope.launch {
++      runCatching {
++        val dl = OnlineSubtitleClient.download(sub, config(), episode ?: sub.episode)
++        val name = OnlineSubtitleStore.fileNameWithLang(dl.fileName, sub.language)
++        val uri =
++          OnlineSubtitleStore.save(
++            context,
++            prefs.subtitleSaveFolder.get(),
++            mediaTitle,
++            name,
++            dl.bytes,
++          )
++        onSubtitleReady(uri)
++      }.onSuccess {
++        onDismiss()
++      }.onFailure {
++        Toast.makeText(context, it.message ?: "Gagal mengunduh subtitle", Toast.LENGTH_LONG).show()
++      }
++      downloadingRef = null
++    }
++  }
++
++  Dialog(
++    onDismissRequest = onDismiss,
++    properties = DialogProperties(usePlatformDefaultWidth = false),
++  ) {
++    Surface(
++      modifier = Modifier.fillMaxWidth(0.94f).heightIn(max = 560.dp),
++      shape = MaterialTheme.shapes.extraLarge,
++      tonalElevation = 6.dp,
++    ) {
++      Column(Modifier.padding(16.dp)) {
++        Text("Cari subtitle online", style = MaterialTheme.typography.titleLarge)
++        Spacer(Modifier.size(8.dp))
++        OutlinedTextField(
++          value = query,
++          onValueChange = { query = it },
++          label = { Text("Judul") },
++          singleLine = true,
++          modifier = Modifier.fillMaxWidth(),
++          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
++          keyboardActions = KeyboardActions(onSearch = { doSearch() }),
++          trailingIcon = {
++            IconButton(onClick = { doSearch() }) { Icon(Icons.Default.Search, contentDescription = "Cari") }
++          },
++        )
++        Spacer(Modifier.size(4.dp))
++        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++          OutlinedTextField(
++            value = languages,
++            onValueChange = { languages = it },
++            label = { Text("Bahasa (id,en)") },
++            singleLine = true,
++            modifier = Modifier.weight(1f),
++          )
++        }
++        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 4.dp)) {
++          FilterChip(selected = useOs, onClick = { useOs = !useOs }, label = { Text("OpenSubtitles") })
++          FilterChip(selected = useSubdl, onClick = { useSubdl = !useSubdl }, label = { Text("SubDL") })
++        }
++        if (season != null && episode != null) {
++          Text(
++            "Terdeteksi S%02dE%02d".format(season, episode),
++            style = MaterialTheme.typography.labelMedium,
++            color = MaterialTheme.colorScheme.outline,
++          )
++        }
++        message?.let {
++          Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
++        }
++        if (loading) {
++          Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.Center) {
++            CircularProgressIndicator()
++          }
++        }
++        LazyColumn(Modifier.weight(1f, fill = false)) {
++          items(results, key = { it.provider.name + it.ref }) { sub ->
++            Column(
++              Modifier
++                .fillMaxWidth()
++                .clickable(enabled = downloadingRef == null) { pick(sub) }
++                .padding(vertical = 8.dp),
++            ) {
++              Text(
++                sub.title,
++                maxLines = 2,
++                overflow = TextOverflow.Ellipsis,
++                fontWeight = FontWeight.Medium,
++              )
++              Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
++                Text(
++                  "${sub.provider.label} · ${sub.language}",
++                  style = MaterialTheme.typography.labelMedium,
++                  color = MaterialTheme.colorScheme.primary,
++                )
++                if (sub.info.isNotBlank()) {
++                  Text(
++                    sub.info,
++                    style = MaterialTheme.typography.labelMedium,
++                    color = MaterialTheme.colorScheme.outline,
++                  )
++                }
++                if (downloadingRef == sub.ref) {
++                  CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
++                }
++              }
++            }
++            HorizontalDivider()
++          }
++        }
++        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
++          TextButton(onClick = onDismiss) { Text("Tutup") }
++        }
++      }
++    }
++  }
++}
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitlePreferencesSection.kt b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitlePreferencesSection.kt
+new file mode 100644
+index 0000000..211b536
+--- /dev/null
++++ b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitlePreferencesSection.kt
+@@ -0,0 +1,80 @@
++package app.marlboroadvance.mpvex.driveplayer.subtitles
++
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.lazy.LazyListScope
++import androidx.compose.material3.MaterialTheme
++import androidx.compose.material3.Text
++import androidx.compose.material3.TextField
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.text.input.PasswordVisualTransformation
++import androidx.compose.ui.text.input.VisualTransformation
++import app.marlboroadvance.mpvex.preferences.SubtitlesPreferences
++import app.marlboroadvance.mpvex.preferences.preference.Preference
++import app.marlboroadvance.mpvex.preferences.preference.collectAsState
++import app.marlboroadvance.mpvex.ui.preferences.PreferenceCard
++import app.marlboroadvance.mpvex.ui.preferences.PreferenceDivider
++import app.marlboroadvance.mpvex.ui.preferences.PreferenceSectionHeader
++import me.zhanghai.compose.preference.TextFieldPreference
++
++/** Fork: bagian "Subtitle online" di layar pengaturan subtitle. */
++fun LazyListScope.onlineSubtitleSection(preferences: SubtitlesPreferences) {
++  item { PreferenceSectionHeader(title = "Subtitle online") }
++  item {
++    PreferenceCard {
++      OnlinePref("API key OpenSubtitles", preferences.openSubtitlesApiKey, secret = true,
++        hint = "Dari opensubtitles.com/consumers")
++      PreferenceDivider()
++      OnlinePref("Username OpenSubtitles (opsional)", preferences.openSubtitlesUsername,
++        hint = "Dengan login, kuota unduhan harian lebih besar")
++      PreferenceDivider()
++      OnlinePref("Password OpenSubtitles (opsional)", preferences.openSubtitlesPassword, secret = true,
++        hint = "Disimpan lokal di perangkat")
++      PreferenceDivider()
++      OnlinePref("API key SubDL", preferences.subdlApiKey, secret = true,
++        hint = "Dari subdl.com/panel/api")
++      PreferenceDivider()
++      OnlinePref("Bahasa default", preferences.onlineSubLanguages,
++        hint = "Kode dipisah koma, contoh: id,en")
++    }
++  }
++}
++
++@Composable
++private fun OnlinePref(
++  title: String,
++  pref: Preference<String>,
++  secret: Boolean = false,
++  hint: String,
++) {
++  val value by pref.collectAsState()
++  TextFieldPreference(
++    value = value,
++    onValueChange = pref::set,
++    textToValue = { it.trim() },
++    title = { Text(title) },
++    summary = {
++      val shown =
++        when {
++          value.isBlank() -> hint
++          secret -> "•".repeat(minOf(value.length, 12))
++          else -> value
++        }
++      Text(shown, color = MaterialTheme.colorScheme.outline)
++    },
++    textField = { v, onChange, _ ->
++      Column {
++        Text(hint)
++        TextField(
++          value = v,
++          onValueChange = onChange,
++          singleLine = true,
++          modifier = Modifier.fillMaxWidth(),
++          visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
++        )
++      }
++    },
++  )
++}
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleStore.kt b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleStore.kt
+new file mode 100644
+index 0000000..5483b79
+--- /dev/null
++++ b/app/src/main/java/app/marlboroadvance/mpvex/driveplayer/subtitles/OnlineSubtitleStore.kt
+@@ -0,0 +1,70 @@
++package app.marlboroadvance.mpvex.driveplayer.subtitles
++
++import android.content.Context
++import android.net.Uri
++import android.webkit.MimeTypeMap
++import androidx.documentfile.provider.DocumentFile
++import app.marlboroadvance.mpvex.utils.media.ChecksumUtils
++import java.io.File
++
++/**
++ * Fork: menyimpan subtitle hasil unduhan.
++ *
++ * Tujuan: folder simpan subtitle di pengaturan (SAF) bila diisi, subfolder bernama CRC32 judul media
++ * (sama dengan yang dipindai ulang oleh PlayerViewModel.scanLocalSubtitles). Bila tidak diisi,
++ * disimpan di penyimpanan app: files/online_subs/<CRC32>/.
++ */
++object OnlineSubtitleStore {
++  private const val APP_DIR = "online_subs"
++
++  fun appDir(context: Context, mediaTitle: String): File =
++    File(File(context.getExternalFilesDir(null) ?: context.filesDir, APP_DIR), ChecksumUtils.getCRC32(mediaTitle))
++
++  fun sanitize(name: String): String {
++    val cleaned = name.replace(Regex("""[\\/:*?"<>|\u0000-\u001f]"""), "_").trim().trim('.')
++    return cleaned.ifBlank { "subtitle.srt" }
++  }
++
++  /** Tambah kode bahasa sebelum ekstensi supaya beberapa bahasa untuk video yang sama tidak saling timpa. */
++  fun fileNameWithLang(name: String, lang: String): String {
++    val base = sanitize(name)
++    val dot = base.lastIndexOf('.')
++    val stem = if (dot > 0) base.substring(0, dot) else base
++    val ext = if (dot > 0) base.substring(dot) else ".srt"
++    val tag = lang.lowercase().filter { it.isLetterOrDigit() || it == '-' }
++    return if (tag.isNotEmpty() && !stem.lowercase().endsWith(".$tag")) "$stem.$tag$ext" else "$stem$ext"
++  }
++
++  fun save(
++    context: Context,
++    saveFolderUri: String,
++    mediaTitle: String,
++    fileName: String,
++    bytes: ByteArray,
++  ): Uri {
++    if (saveFolderUri.isNotBlank()) {
++      val parent = DocumentFile.fromTreeUri(context, Uri.parse(saveFolderUri))
++      if (parent != null && parent.canWrite()) {
++        val folderName = ChecksumUtils.getCRC32(mediaTitle)
++        val dir =
++          parent.findFile(folderName)?.takeIf { it.isDirectory }
++            ?: parent.createDirectory(folderName)
++        if (dir != null) {
++          dir.findFile(fileName)?.delete()
++          val ext = fileName.substringAfterLast('.', "").lowercase()
++          val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
++          val doc = dir.createFile(mime, fileName)
++          if (doc != null) {
++            context.contentResolver.openOutputStream(doc.uri, "wt")?.use { it.write(bytes) }
++            return doc.uri
++          }
++        }
++      }
++      // Folder simpan tidak bisa ditulis: lanjut ke penyimpanan app.
++    }
++    val dir = appDir(context, mediaTitle).apply { mkdirs() }
++    val file = File(dir, fileName)
++    file.writeBytes(bytes)
++    return Uri.fromFile(file)
++  }
++}
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/preferences/SubtitlesPreferences.kt b/app/src/main/java/app/marlboroadvance/mpvex/preferences/SubtitlesPreferences.kt
+index 51c7df4..dfe44ce 100644
+--- a/app/src/main/java/app/marlboroadvance/mpvex/preferences/SubtitlesPreferences.kt
++++ b/app/src/main/java/app/marlboroadvance/mpvex/preferences/SubtitlesPreferences.kt
+@@ -45,6 +45,13 @@ class SubtitlesPreferences(
+   val pickerPath = preferenceStore.getString("sub_picker_path")
+   
+   val subtitleSaveFolder = preferenceStore.getString("sub_save_folder", "")
++
++  // Fork: subtitle online (OpenSubtitles / SubDL)
++  val openSubtitlesApiKey = preferenceStore.getString("sub_os_api_key", "")
++  val openSubtitlesUsername = preferenceStore.getString("sub_os_username", "")
++  val openSubtitlesPassword = preferenceStore.getString("sub_os_password", "")
++  val subdlApiKey = preferenceStore.getString("sub_subdl_api_key", "")
++  val onlineSubLanguages = preferenceStore.getString("sub_online_languages", "id,en")
+ }
+ 
+ enum class SubtitleJustification(
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/ui/player/PlayerViewModel.kt b/app/src/main/java/app/marlboroadvance/mpvex/ui/player/PlayerViewModel.kt
+index e07bb3f..d482bbf 100644
+--- a/app/src/main/java/app/marlboroadvance/mpvex/ui/player/PlayerViewModel.kt
++++ b/app/src/main/java/app/marlboroadvance/mpvex/ui/player/PlayerViewModel.kt
+@@ -455,6 +455,17 @@ class PlayerViewModel(
+ 
+   private fun scanLocalSubtitles(mediaTitle: String) {
+     viewModelScope.launch(Dispatchers.IO) {
++      // Fork: subtitle online yang disimpan di penyimpanan app (saat folder simpan belum diatur)
++      runCatching {
++        app.marlboroadvance.mpvex.driveplayer.subtitles.OnlineSubtitleStore
++          .appDir(host.context, mediaTitle)
++          .listFiles()
++          ?.filter { it.isFile && isValidSubtitleFile(it.name) }
++          ?.forEach { f ->
++            withContext(Dispatchers.Main) { addSubtitle(Uri.fromFile(f), select = false, silent = true) }
++          }
++      }
++
+       val saveFolderUri = subtitlesPreferences.subtitleSaveFolder.get()
+       if (saveFolderUri.isBlank()) return@launch
+       
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/PlayerSheets.kt b/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/PlayerSheets.kt
+index 8cce7ec..f77f714 100644
+--- a/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/PlayerSheets.kt
++++ b/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/PlayerSheets.kt
+@@ -89,6 +89,15 @@ fun PlayerSheets(
+       } else null
+ 
+       var showFilePicker by remember { mutableStateOf(false) }
++      var showOnlineSearch by remember { mutableStateOf(false) }
++
++      if (showOnlineSearch) {
++        app.marlboroadvance.mpvex.driveplayer.subtitles.OnlineSubtitleDialog(
++          mediaTitle = currentMediaTitle,
++          onSubtitleReady = { onAddSubtitle(it) },
++          onDismiss = { showOnlineSearch = false },
++        )
++      }
+ 
+       if (showFilePicker) {
+           app.marlboroadvance.mpvex.ui.browser.dialogs.FilePickerDialog(
+@@ -130,7 +139,8 @@ fun PlayerSheets(
+         onRemoveSubtitle = onRemoveSubtitle,
+         onOpenSubtitleSettings = { onOpenPanel(Panels.SubtitleSettings) },
+         onOpenSubtitleDelay = { onOpenPanel(Panels.SubtitleDelay) },
+-        onDismissRequest = onDismissRequest
++        onDismissRequest = onDismissRequest,
++        onSearchOnline = { showOnlineSearch = true },
+       )
+     }
+ 
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/components/sheets/SubtitleTracksSheet.kt b/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/components/sheets/SubtitleTracksSheet.kt
+index 44b5fbb..3b80377 100644
+--- a/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/components/sheets/SubtitleTracksSheet.kt
++++ b/app/src/main/java/app/marlboroadvance/mpvex/ui/player/controls/components/sheets/SubtitleTracksSheet.kt
+@@ -33,6 +33,7 @@ fun SubtitlesSheet(
+   onOpenSubtitleDelay: () -> Unit,
+   onRemoveSubtitle: (Int) -> Unit,
+   onDismissRequest: () -> Unit,
++  onSearchOnline: () -> Unit = {},
+   modifier: Modifier = Modifier
+ ) {
+   val items = remember(tracks) {
+@@ -62,6 +63,9 @@ fun SubtitlesSheet(
+         stringResource(R.string.player_sheets_add_ext_sub),
+         onAddSubtitle,
+         actions = {
++          IconButton(onClick = onSearchOnline) {
++            Icon(Icons.Default.CloudDownload, null)
++          }
+           IconButton(onClick = onOpenSubtitleSettings) {
+             Icon(Icons.Default.Palette, null)
+           }
+diff --git a/app/src/main/java/app/marlboroadvance/mpvex/ui/preferences/SubtitlesPreferencesScreen.kt b/app/src/main/java/app/marlboroadvance/mpvex/ui/preferences/SubtitlesPreferencesScreen.kt
+index 315eb84..63225d9 100644
+--- a/app/src/main/java/app/marlboroadvance/mpvex/ui/preferences/SubtitlesPreferencesScreen.kt
++++ b/app/src/main/java/app/marlboroadvance/mpvex/ui/preferences/SubtitlesPreferencesScreen.kt
+@@ -153,6 +153,9 @@ object SubtitlesPreferencesScreen : Screen {
+               .fillMaxSize()
+               .padding(padding),
+         ) {
++          // Fork: subtitle online (OpenSubtitles / SubDL)
++          app.marlboroadvance.mpvex.driveplayer.subtitles.onlineSubtitleSection(preferences)
++
+           // === GENERAL SECTION ===
+           item {
+             PreferenceSectionHeader(title = stringResource(R.string.general))
+diff --git a/website/README.md b/website/README.md
+index 4fb1e33..0e4df3a 100644
+--- a/website/README.md
++++ b/website/README.md
+@@ -20,6 +20,7 @@ Get the latest stable release directly from GitHub or the IzzyOnDroid repository
+ 
+ | Source              | Link                                                                                                                                                              |
+ | :------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
++| **Google Play**     | [![Google Play](https://img.shields.io/badge/Get%20it%20on-Google%20Play-414141?style=flat-square&logo=google-play&logoColor=white)](https://play.google.com/store/apps/details?id=app.adityanarvekar.mpvex&pli=1) |
+ | **GitHub Releases** | [![Download](https://img.shields.io/badge/Download-Latest%20APK-7C3AED?style=flat-square&logo=github)](https://github.com/marlboro-advance/mpvEx/releases/latest) |
+ | **IzzyOnDroid**     | [![IzzyOnDroid](https://img.shields.io/badge/Get%20it%20on-IzzyOnDroid-blue?style=flat-square)](https://apt.izzysoft.de/packages/app.marlboroadvance.mpvex)       |
+ 

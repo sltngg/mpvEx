@@ -153,6 +153,9 @@ object SubtitlesPreferencesScreen : Screen {
               .fillMaxSize()
               .padding(padding),
         ) {
+          // Fork: subtitle online (OpenSubtitles / SubDL)
+          app.marlboroadvance.mpvex.driveplayer.subtitles.onlineSubtitleSection(preferences)
+
           // === GENERAL SECTION ===
           item {
             PreferenceSectionHeader(title = stringResource(R.string.general))

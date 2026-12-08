@@ -45,6 +45,13 @@ class SubtitlesPreferences(
   val pickerPath = preferenceStore.getString("sub_picker_path")
   
   val subtitleSaveFolder = preferenceStore.getString("sub_save_folder", "")
+
+  // Fork: subtitle online (OpenSubtitles / SubDL)
+  val openSubtitlesApiKey = preferenceStore.getString("sub_os_api_key", "")
+  val openSubtitlesUsername = preferenceStore.getString("sub_os_username", "")
+  val openSubtitlesPassword = preferenceStore.getString("sub_os_password", "")
+  val subdlApiKey = preferenceStore.getString("sub_subdl_api_key", "")
+  val onlineSubLanguages = preferenceStore.getString("sub_online_languages", "id,en")
 }
 
 enum class SubtitleJustification(

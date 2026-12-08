@@ -455,6 +455,17 @@ class PlayerViewModel(
 
   private fun scanLocalSubtitles(mediaTitle: String) {
     viewModelScope.launch(Dispatchers.IO) {
+      // Fork: subtitle online yang disimpan di penyimpanan app (saat folder simpan belum diatur)
+      runCatching {
+        app.marlboroadvance.mpvex.driveplayer.subtitles.OnlineSubtitleStore
+          .appDir(host.context, mediaTitle)
+          .listFiles()
+          ?.filter { it.isFile && isValidSubtitleFile(it.name) }
+          ?.forEach { f ->
+            withContext(Dispatchers.Main) { addSubtitle(Uri.fromFile(f), select = false, silent = true) }
+          }
+      }
+
       val saveFolderUri = subtitlesPreferences.subtitleSaveFolder.get()
       if (saveFolderUri.isBlank()) return@launch
       
