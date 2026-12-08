@@ -44,6 +44,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.marlboroadvance.mpvex.R
+import app.marlboroadvance.mpvex.driveplayer.subtitles.onlineSubtitleSection
 import app.marlboroadvance.mpvex.preferences.SubtitlesPreferences
 import app.marlboroadvance.mpvex.preferences.preference.collectAsState
 import app.marlboroadvance.mpvex.presentation.Screen
@@ -154,7 +155,7 @@ object SubtitlesPreferencesScreen : Screen {
               .padding(padding),
         ) {
           // Fork: subtitle online (OpenSubtitles / SubDL)
-          app.marlboroadvance.mpvex.driveplayer.subtitles.onlineSubtitleSection(preferences)
+          onlineSubtitleSection(preferences)
 
           // === GENERAL SECTION ===
           item {
