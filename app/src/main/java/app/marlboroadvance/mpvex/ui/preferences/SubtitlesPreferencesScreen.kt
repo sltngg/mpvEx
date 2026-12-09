@@ -154,7 +154,7 @@ object SubtitlesPreferencesScreen : Screen {
               .fillMaxSize()
               .padding(padding),
         ) {
-          // Fork: subtitle online (OpenSubtitles / SubDL)
+          // Fork: subtitle online (OpenSubtitles / SubDL / SubSource)
           onlineSubtitleSection(preferences)
 
           // === GENERAL SECTION ===

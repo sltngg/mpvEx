@@ -50,7 +50,7 @@ import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
 /**
- * Fork: dialog cari subtitle online (OpenSubtitles / SubDL) dari dalam player.
+ * Fork: dialog cari subtitle online (OpenSubtitles / SubDL / SubSource) dari dalam player.
  * Hasil diunduh, disimpan, lalu langsung ditambahkan & dipilih di mpv lewat [onSubtitleReady].
  */
 @Composable
@@ -68,6 +68,7 @@ fun OnlineSubtitleDialog(
   var languages by remember { mutableStateOf(prefs.onlineSubLanguages.get()) }
   var useOs by remember { mutableStateOf(true) }
   var useSubdl by remember { mutableStateOf(true) }
+  var useSubsource by remember { mutableStateOf(true) }
   val season = parsed?.season?.takeIf { parsed.type == "tv" }
   val episode = parsed?.episode?.takeIf { parsed.type == "tv" }
 
@@ -82,6 +83,7 @@ fun OnlineSubtitleDialog(
       openSubtitlesUsername = prefs.openSubtitlesUsername.get().trim(),
       openSubtitlesPassword = prefs.openSubtitlesPassword.get(),
       subdlApiKey = prefs.subdlApiKey.get().trim(),
+      subsourceApiKey = prefs.subsourceApiKey.get().trim(),
     )
 
   fun doSearch() {
@@ -98,6 +100,7 @@ fun OnlineSubtitleDialog(
         buildList {
           if (useOs) add(SubtitleProvider.OpenSubtitles)
           if (useSubdl) add(SubtitleProvider.SubDL)
+          if (useSubsource) add(SubtitleProvider.SubSource)
         }
       for (p in providers) {
         runCatching { OnlineSubtitleClient.search(p, cfg, query.trim(), languages, season, episode) }
@@ -178,6 +181,7 @@ fun OnlineSubtitleDialog(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 4.dp)) {
           FilterChip(selected = useOs, onClick = { useOs = !useOs }, label = { Text("OpenSubtitles") })
           FilterChip(selected = useSubdl, onClick = { useSubdl = !useSubdl }, label = { Text("SubDL") })
+          FilterChip(selected = useSubsource, onClick = { useSubsource = !useSubsource }, label = { Text("SubSource") })
         }
         if (season != null && episode != null) {
           Text(

@@ -36,6 +36,9 @@ fun LazyListScope.onlineSubtitleSection(preferences: SubtitlesPreferences) {
       OnlinePref("API key SubDL", preferences.subdlApiKey, secret = true,
         hint = "Dari subdl.com/panel/api")
       PreferenceDivider()
+      OnlinePref("API key SubSource", preferences.subsourceApiKey, secret = true,
+        hint = "Dari tab API di akun subsource.net")
+      PreferenceDivider()
       OnlinePref("Bahasa default", preferences.onlineSubLanguages,
         hint = "Kode dipisah koma, contoh: id,en")
     }
